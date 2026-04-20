@@ -63,6 +63,7 @@ type (
 	foundLocalFileMsg       gitcha.SearchResult
 	localFileSearchFinished struct{}
 	statusMessageTimeoutMsg applicationContext
+	navigateBackMsg         struct{}
 )
 
 // applicationContext indicates the area of the application something applies
@@ -240,7 +241,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 			return m, tea.Quit
 
-		case "left", "h", "delete":
+		case "left", "delete":
 			if m.state == stateShowDocument {
 				cmds = append(cmds, m.unloadDocument()...)
 				return m, tea.Batch(cmds...)
@@ -299,6 +300,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			newStashModel, cmd := m.stash.update(msg)
 			m.stash = newStashModel
 			cmds = append(cmds, cmd)
+		}
+
+	case navigateBackMsg:
+		if m.state == stateShowDocument {
+			batch := m.unloadDocument()
+			return m, tea.Batch(batch...)
 		}
 	}
 
