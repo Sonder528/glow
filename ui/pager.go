@@ -469,6 +469,7 @@ func (m pagerModel) update(msg tea.Msg) (pagerModel, tea.Cmd) {
 				body := string(utils.RemoveFrontmatter([]byte(m.currentDocument.Body)))
 				return m, renderWithGlamour(m, body)
 			}
+			return m, func() tea.Msg { return navigateBackMsg{} }
 
 		case "l":
 			if m.linkMode {
