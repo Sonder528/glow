@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -89,6 +90,11 @@ const (
 	pagerStateStatusMessage
 )
 
+type historyEntry struct {
+	markdown markdown
+	scrollY  int
+}
+
 type pagerModel struct {
 	common   *commonModel
 	viewport viewport.Model
@@ -101,6 +107,15 @@ type pagerModel struct {
 	// Current document being rendered, sans-glamour rendering. We cache
 	// it here so we can re-render it on resize.
 	currentDocument markdown
+
+	// Link navigation
+	linkMode       bool
+	selectedLink   int
+	relativeLinks  []link
+
+	// Navigation history
+	historyBack    []historyEntry
+	historyForward []historyEntry
 
 	watcher *fsnotify.Watcher
 }
@@ -178,6 +193,149 @@ func (m *pagerModel) unload() {
 	m.unwatchFile()
 }
 
+func (m *pagerModel) refreshLinks() {
+	if m.currentDocument.Body == "" {
+		m.relativeLinks = nil
+		return
+	}
+	m.relativeLinks = m.currentDocument.GetRelativeLinks()
+}
+
+func (m *pagerModel) enterLinkMode() {
+	m.refreshLinks()
+	if len(m.relativeLinks) == 0 {
+		return
+	}
+	m.linkMode = true
+	m.selectedLink = 0
+}
+
+func (m *pagerModel) exitLinkMode() {
+	m.linkMode = false
+	m.selectedLink = 0
+}
+
+func (m *pagerModel) nextLink() {
+	if len(m.relativeLinks) == 0 {
+		return
+	}
+	if !m.linkMode {
+		m.enterLinkMode()
+		return
+	}
+	m.selectedLink = (m.selectedLink + 1) % len(m.relativeLinks)
+}
+
+func (m *pagerModel) prevLink() {
+	if len(m.relativeLinks) == 0 {
+		return
+	}
+	if !m.linkMode {
+		m.enterLinkMode()
+		return
+	}
+	m.selectedLink = (m.selectedLink - 1 + len(m.relativeLinks)) % len(m.relativeLinks)
+}
+
+func (m *pagerModel) goBack() bool {
+	if len(m.historyBack) == 0 {
+		return false
+	}
+	entry := m.historyBack[len(m.historyBack)-1]
+	m.historyBack = m.historyBack[:len(m.historyBack)-1]
+	m.historyForward = append(m.historyForward, historyEntry{
+		markdown: m.currentDocument,
+		scrollY:  m.viewport.YOffset,
+	})
+	m.currentDocument = entry.markdown
+	m.viewport.YOffset = entry.scrollY
+	m.exitLinkMode()
+	m.refreshLinks()
+	return true
+}
+
+func (m *pagerModel) goForward() bool {
+	if len(m.historyForward) == 0 {
+		return false
+	}
+	entry := m.historyForward[len(m.historyForward)-1]
+	m.historyForward = m.historyForward[:len(m.historyForward)-1]
+	m.historyBack = append(m.historyBack, historyEntry{
+		markdown: m.currentDocument,
+		scrollY:  m.viewport.YOffset,
+	})
+	m.currentDocument = entry.markdown
+	m.viewport.YOffset = entry.scrollY
+	m.exitLinkMode()
+	m.refreshLinks()
+	return true
+}
+
+func (m *pagerModel) openCurrentLink() (bool, tea.Cmd) {
+	if !m.linkMode || len(m.relativeLinks) == 0 {
+		return false, nil
+	}
+	if m.selectedLink < 0 || m.selectedLink >= len(m.relativeLinks) {
+		return false, nil
+	}
+
+	link := m.relativeLinks[m.selectedLink]
+	resolvedPath, exists, err := m.currentDocument.ResolveLink(link.URL)
+
+	if err != nil {
+		log.Error("error resolving link", "url", link.URL, "error", err)
+		return false, m.showStatusMessage(pagerStatusMessage{
+			message: fmt.Sprintf("Error: %v", err),
+			isError: true,
+		})
+	}
+
+	if !exists {
+		log.Warn("link target does not exist", "url", link.URL, "resolved", resolvedPath)
+		return false, m.showStatusMessage(pagerStatusMessage{
+			message: fmt.Sprintf("File not found: %s", link.URL),
+			isError: true,
+		})
+	}
+
+	if resolvedPath == "" {
+		return false, nil
+	}
+
+	info, err := os.Stat(resolvedPath)
+	if err != nil {
+		return false, m.showStatusMessage(pagerStatusMessage{
+			message: fmt.Sprintf("Error: %v", err),
+			isError: true,
+		})
+	}
+
+	if !utils.IsMarkdownFile(resolvedPath) && !info.IsDir() {
+		return false, m.showStatusMessage(pagerStatusMessage{
+			message: fmt.Sprintf("Not a markdown file: %s", link.URL),
+			isError: true,
+		})
+	}
+
+	cwd, _ := os.Getwd()
+	note := stripAbsolutePath(resolvedPath, cwd)
+
+	newMd := markdown{
+		localPath: resolvedPath,
+		Note:      note,
+		Modtime:   info.ModTime(),
+	}
+
+	m.historyBack = append(m.historyBack, historyEntry{
+		markdown: m.currentDocument,
+		scrollY:  m.viewport.YOffset,
+	})
+	m.historyForward = nil
+	m.exitLinkMode()
+
+	return true, loadLocalMarkdown(&newMd)
+}
+
 func (m pagerModel) update(msg tea.Msg) (pagerModel, tea.Cmd) {
 	var (
 		cmd  tea.Cmd
@@ -188,34 +346,53 @@ func (m pagerModel) update(msg tea.Msg) (pagerModel, tea.Cmd) {
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "q", keyEsc:
+			if m.linkMode {
+				m.exitLinkMode()
+				return m, nil
+			}
 			if m.state != pagerStateBrowse {
 				m.state = pagerStateBrowse
 				return m, nil
 			}
 		case "home", "g":
+			if m.linkMode {
+				m.exitLinkMode()
+			}
 			m.viewport.GotoTop()
 			if m.viewport.HighPerformanceRendering {
 				cmds = append(cmds, viewport.Sync(m.viewport))
 			}
 		case "end", "G":
+			if m.linkMode {
+				m.exitLinkMode()
+			}
 			m.viewport.GotoBottom()
 			if m.viewport.HighPerformanceRendering {
 				cmds = append(cmds, viewport.Sync(m.viewport))
 			}
 
 		case "d":
+			if m.linkMode {
+				m.exitLinkMode()
+			}
 			m.viewport.HalfViewDown()
 			if m.viewport.HighPerformanceRendering {
 				cmds = append(cmds, viewport.Sync(m.viewport))
 			}
 
 		case "u":
+			if m.linkMode {
+				m.exitLinkMode()
+			}
 			m.viewport.HalfViewUp()
 			if m.viewport.HighPerformanceRendering {
 				cmds = append(cmds, viewport.Sync(m.viewport))
 			}
 
 		case "e":
+			if m.linkMode {
+				m.exitLinkMode()
+			}
 			lineno := int(math.RoundToEven(float64(m.viewport.TotalLineCount()) * m.viewport.ScrollPercent()))
 			if m.viewport.AtTop() {
 				lineno = 0
@@ -228,6 +405,9 @@ func (m pagerModel) update(msg tea.Msg) (pagerModel, tea.Cmd) {
 			return m, openEditor(m.currentDocument.localPath, lineno)
 
 		case "c":
+			if m.linkMode {
+				m.exitLinkMode()
+			}
 			// Copy using OSC 52
 			termenv.Copy(m.currentDocument.Body)
 			// Copy using native system clipboard
@@ -235,12 +415,67 @@ func (m pagerModel) update(msg tea.Msg) (pagerModel, tea.Cmd) {
 			cmds = append(cmds, m.showStatusMessage(pagerStatusMessage{"Copied contents", false}))
 
 		case "r":
+			if m.linkMode {
+				m.exitLinkMode()
+			}
 			return m, loadLocalMarkdown(&m.currentDocument)
 
 		case "?":
+			if m.linkMode {
+				m.exitLinkMode()
+			}
 			m.toggleHelp()
 			if m.viewport.HighPerformanceRendering {
 				cmds = append(cmds, viewport.Sync(m.viewport))
+			}
+
+		case "tab":
+			m.nextLink()
+			if m.linkMode {
+				link := m.relativeLinks[m.selectedLink]
+				cmds = append(cmds, m.showStatusMessage(pagerStatusMessage{
+					message: fmt.Sprintf("[%d/%d] %s -> %s", m.selectedLink+1, len(m.relativeLinks), link.Text, link.URL),
+					isError: false,
+				}))
+			}
+
+		case "shift+tab":
+			m.prevLink()
+			if m.linkMode {
+				link := m.relativeLinks[m.selectedLink]
+				cmds = append(cmds, m.showStatusMessage(pagerStatusMessage{
+					message: fmt.Sprintf("[%d/%d] %s -> %s", m.selectedLink+1, len(m.relativeLinks), link.Text, link.URL),
+					isError: false,
+				}))
+			}
+
+		case keyEnter:
+			if m.linkMode {
+				opened, openCmd := m.openCurrentLink()
+				if opened {
+					return m, openCmd
+				}
+				if openCmd != nil {
+					cmds = append(cmds, openCmd)
+				}
+			}
+
+		case "backspace", "h":
+			if m.linkMode {
+				m.exitLinkMode()
+				return m, nil
+			}
+			if m.goBack() {
+				return m, loadLocalMarkdown(&m.currentDocument)
+			}
+
+		case "l":
+			if m.linkMode {
+				m.exitLinkMode()
+				return m, nil
+			}
+			if m.goForward() {
+				return m, loadLocalMarkdown(&m.currentDocument)
 			}
 		}
 
@@ -376,17 +611,29 @@ func (m pagerModel) helpView() (s string) {
 		"q       quit",
 	}
 
+	col2 := []string{
+		"tab        next link",
+		"shift+tab  prev link",
+		"enter      open link",
+		"h/bs       go back",
+		"l          go forward",
+	}
+
 	s += "\n"
 	s += "k/↑      up                  " + col1[0] + "\n"
 	s += "j/↓      down                " + col1[1] + "\n"
 	s += "b/pgup   page up             " + col1[2] + "\n"
 	s += "f/pgdn   page down           " + col1[3] + "\n"
 	s += "u        ½ page up           " + col1[4] + "\n"
-	s += "d        ½ page down         "
-
-	if len(col1) > 5 {
-		s += col1[5]
-	}
+	s += "d        ½ page down         " + col1[5] + "\n"
+	s += "                         " + col1[6] + "\n"
+	s += "                         \n"
+	s += "   ** Link Navigation **\n"
+	s += "                         " + col2[0] + "\n"
+	s += "                         " + col2[1] + "\n"
+	s += "                         " + col2[2] + "\n"
+	s += "                         " + col2[3] + "\n"
+	s += "                         " + col2[4]
 
 	s = indent(s, 2)
 
