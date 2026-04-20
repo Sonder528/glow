@@ -3,6 +3,10 @@ package ui
 import (
 	"fmt"
 	"math"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
 	"time"
 	"unicode"
 
@@ -12,6 +16,15 @@ import (
 	"golang.org/x/text/transform"
 	"golang.org/x/text/unicode/norm"
 )
+
+var (
+	markdownLinkRegex = regexp.MustCompile(`\[([^\]]+)\]\(([^)]+)\)`)
+)
+
+type link struct {
+	Text string
+	URL  string
+}
 
 type markdown struct {
 	// Full path of a local markdown file. Only relevant to local documents and
@@ -26,6 +39,109 @@ type markdown struct {
 	Body    string
 	Note    string
 	Modtime time.Time
+
+	// Parsed links from the markdown content
+	links []link
+}
+
+// ExtractLinks parses and extracts all markdown links from the body.
+func (m *markdown) ExtractLinks() {
+	if m.Body == "" {
+		m.links = nil
+		return
+	}
+
+	matches := markdownLinkRegex.FindAllStringSubmatch(m.Body, -1)
+	links := make([]link, 0, len(matches))
+
+	for _, match := range matches {
+		if len(match) >= 3 {
+			links = append(links, link{
+				Text: match[1],
+				URL:  match[2],
+			})
+		}
+	}
+
+	m.links = links
+}
+
+// GetRelativeLinks returns only the links that are relative (not absolute URLs).
+func (m *markdown) GetRelativeLinks() []link {
+	if m.links == nil {
+		m.ExtractLinks()
+	}
+
+	relativeLinks := []link{}
+	for _, l := range m.links {
+		if !isAbsoluteURL(l.URL) {
+			relativeLinks = append(relativeLinks, l)
+		}
+	}
+	return relativeLinks
+}
+
+// ResolveLink resolves a relative link to an absolute file path.
+// Returns the absolute path and a boolean indicating if the file exists.
+func (m *markdown) ResolveLink(linkURL string) (string, bool, error) {
+	if m.localPath == "" {
+		return "", false, fmt.Errorf("cannot resolve link: no local path available")
+	}
+
+	if isAbsoluteURL(linkURL) {
+		return linkURL, false, nil
+	}
+
+	baseDir := filepath.Dir(m.localPath)
+	resolvedPath := filepath.Join(baseDir, linkURL)
+
+	resolvedPath, err := filepath.Abs(resolvedPath)
+	if err != nil {
+		return "", false, fmt.Errorf("failed to resolve path: %w", err)
+	}
+
+	info, err := os.Stat(resolvedPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return resolvedPath, false, nil
+		}
+		return "", false, fmt.Errorf("failed to check file existence: %w", err)
+	}
+
+	if info.IsDir() {
+		resolvedPath = findReadmeInDir(resolvedPath)
+		if resolvedPath == "" {
+			return "", false, fmt.Errorf("directory has no README file")
+		}
+		_, err := os.Stat(resolvedPath)
+		if err != nil {
+			return "", false, err
+		}
+		return resolvedPath, true, nil
+	}
+
+	return resolvedPath, true, nil
+}
+
+func isAbsoluteURL(u string) bool {
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return false
+	}
+	return parsed.Scheme != "" || filepath.IsAbs(u)
+}
+
+func findReadmeInDir(dir string) string {
+	readmeNames := []string{
+		"README.md", "README", "Readme.md", "Readme", "readme.md", "readme",
+	}
+	for _, name := range readmeNames {
+		path := filepath.Join(dir, name)
+		if _, err := os.Stat(path); err == nil {
+			return path
+		}
+	}
+	return ""
 }
 
 // Generate the value we're doing to filter against.
