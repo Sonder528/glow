@@ -466,7 +466,8 @@ func (m pagerModel) update(msg tea.Msg) (pagerModel, tea.Cmd) {
 				return m, nil
 			}
 			if m.goBack() {
-				return m, loadLocalMarkdown(&m.currentDocument)
+				body := string(utils.RemoveFrontmatter([]byte(m.currentDocument.Body)))
+				return m, renderWithGlamour(m, body)
 			}
 
 		case "l":
@@ -475,7 +476,8 @@ func (m pagerModel) update(msg tea.Msg) (pagerModel, tea.Cmd) {
 				return m, nil
 			}
 			if m.goForward() {
-				return m, loadLocalMarkdown(&m.currentDocument)
+				body := string(utils.RemoveFrontmatter([]byte(m.currentDocument.Body)))
+				return m, renderWithGlamour(m, body)
 			}
 		}
 
@@ -484,6 +486,7 @@ func (m pagerModel) update(msg tea.Msg) (pagerModel, tea.Cmd) {
 		log.Info("content rendered", "state", m.state)
 
 		m.setContent(string(msg))
+		m.refreshLinks()
 		if m.viewport.HighPerformanceRendering {
 			cmds = append(cmds, viewport.Sync(m.viewport))
 		}
